@@ -7,7 +7,7 @@ import (
 	"github.com/alecthomas/kong"
 )
 
-var version string = "0.0.0"
+var version string = "0.7.0"
 
 type Globals struct {
 	Headless bool        `help:"Run in headless mode or not"`
