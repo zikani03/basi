@@ -22,7 +22,7 @@ type RunCmd struct {
 	File        string `arg:"" help:"filename for file to run"`
 	Directory   string `short:"d" help:"directory containing .basi files to be run"`
 	URL         string `short:"u" help:"which url to run the test against"`
-	CDPEndpoint string `help:"URL to Chrome Developer Protocol compliant browser/server to run tests on"`
+	CDPEndpoint string `env:"BASI_CDP_ENDPOINT" help:"Browser-level WSS CDP endpoint for an externally managed browser"`
 	Remote      bool   `help:"whether to run remote test"`
 	Docker      bool   `help:"whether to run tests inside docker"`
 	Local       bool   `help:"whether to install playwright locally and run tests"`
@@ -93,7 +93,7 @@ func (r *RunCmd) Run(globals *Globals) error {
 		cdpEndpoint := cmp.Or(parsed.GetMetaFieldString("CDPEndpoint"), r.CDPEndpoint)
 		if cdpEndpoint != "" {
 			if !strings.HasPrefix(cdpEndpoint, "wss://") {
-				return fmt.Errorf("invalid CDP Endpoint provided: '%s'", cdpEndpoint)
+				return fmt.Errorf("CDP endpoint must use wss://")
 			}
 		}
 
