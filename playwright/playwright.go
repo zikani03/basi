@@ -167,6 +167,10 @@ func (e *Executor) Run(ctx context.Context) (interface{}, error) {
 	}
 
 	if err != nil {
+		if e.CDPEndpoint != "" {
+			// Connection errors can include the authenticated WebSocket URL.
+			return nil, fmt.Errorf("could not connect to external Chromium over CDP")
+		}
 		return nil, fmt.Errorf("could not launch Chromium: %w", err)
 	}
 	context, err := browser.NewContext()

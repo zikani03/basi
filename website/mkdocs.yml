@@ -15,6 +15,7 @@ nav:
   - Home: index.md
   - Quickstart: quickstart.md
   - Installation: installation.md
+  - External Chromium (CDP): using-basi-with-external-browser.md
   - Actions: actions.md
   - Assertions: assertions.md
   - "Experiment: playwright gen": generate-playwright.md
