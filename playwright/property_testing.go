@@ -63,6 +63,39 @@ type ExecutionContext struct {
 	Invariants    *InvariantRegistry
 	Variables     *VariableStore
 	CurrentOrigin string
+
+	// Bus coordinates signals between actors in multi-actor scenarios.
+	// Nil in single-actor runs.
+	Bus SignalBus
+	// StrictVars makes references to unset $variables fail the action
+	// instead of passing the token through unchanged (multi-actor scenarios).
+	StrictVars bool
+	// SyncTimeout is the default timeout for Await when the action does not
+	// carry an explicit number of seconds.
+	SyncTimeout time.Duration
+	// BlockingAwait makes Await block until the signal arrives (concurrent
+	// mode). When false, Await is sequential-mode: it fails immediately if
+	// the signal has not been sent yet.
+	BlockingAwait bool
+}
+
+// varTokenRe matches $variable references as defined by the basi lexer.
+var varTokenRe = regexp.MustCompile(`\$[a-zA-Z][a-zA-Z_\d]*`)
+
+// Resolve interpolates $var and {{faker.*}} references in s. When StrictVars
+// is set, referencing a variable that has not been set fails with an error
+// instead of leaving the token in place (spec: referencing an unset variable
+// fails the action).
+func (ec *ExecutionContext) Resolve(s string) (string, error) {
+	if ec != nil && ec.StrictVars && ec.Variables != nil && strings.Contains(s, "$") {
+		for _, match := range varTokenRe.FindAllString(s, -1) {
+			name := strings.TrimPrefix(match, "$")
+			if ec.Variables.Get(name) == nil {
+				return "", fmt.Errorf("variable %s is not set", match)
+			}
+		}
+	}
+	return ec.Interpolate(s), nil
 }
 
 // Interpolate resolves both {{faker.<type>}} tokens and $var references in s.

@@ -50,6 +50,41 @@ func (r *RunCmd) getParsedTimeout() float64 {
 	return float64(d.Milliseconds())
 }
 
+// multiActorBus creates the signal bus for multi-actor scenarios; nil for
+// single-actor runs.
+func multiActorBus(scenario *basi.Scenario) playwright.SignalBus {
+	if scenario == nil || !scenario.MultiActor {
+		return nil
+	}
+	return playwright.NewSignalBus()
+}
+
+// printActorSummary writes the per-actor outcome list to stderr.
+func printActorSummary(result playwright.MultiActorResult) {
+	for _, a := range result.Actors {
+		mark := "✗"
+		switch a.Status {
+		case "passed":
+			mark = "✓"
+		case "cancelled":
+			mark = "-"
+		}
+		fmt.Fprintf(os.Stderr, "%s %s %-9s %d/%d steps", a.Name, mark, a.Status, a.StepsDone, a.StepsTotal)
+		if a.Status != "passed" {
+			if a.FailLine > 0 || a.FailingAction != "" {
+				fmt.Fprintf(os.Stderr, "   line %d: %s", a.FailLine, a.FailingAction)
+			}
+			if a.FailMessage != "" {
+				fmt.Fprintf(os.Stderr, "\n    %s", a.FailMessage)
+			}
+			if a.Screenshot != "" {
+				fmt.Fprintf(os.Stderr, "\n    screenshot: %s", a.Screenshot)
+			}
+		}
+		fmt.Fprintln(os.Stderr)
+	}
+}
+
 func (r *RunCmd) Run(globals *Globals) error {
 	fileData, err := os.ReadFile(r.File)
 	if err != nil {
@@ -71,6 +106,41 @@ func (r *RunCmd) Run(globals *Globals) error {
 			return err
 		}
 
+		// Compile the scenario: validates multi-actor structure and produces
+		// the actor-tagged timeline.
+		scenario, err := basi.CompileScenario(parsed)
+		if err != nil {
+			return err
+		}
+		if scenario.MultiActor && scenario.Mode == basi.ModeConcurrent {
+			return fmt.Errorf("multi-actor Mode %q is not yet supported; use Mode %q", basi.ModeConcurrent, basi.ModeSequential)
+		}
+
+		newAction := func(p *basi.Action) playwright.ExecutorAction {
+			action := *playwright.NewExecutorAction(p)
+			if r.Timeout != "" {
+				action.Timeout = r.getParsedTimeout()
+			}
+			return action
+		}
+
+		segments := make([]playwright.ActorSegment, 0)
+		if scenario.MultiActor {
+			// Split the timeline into contiguous same-actor segments.
+			for _, ta := range scenario.Timeline {
+				action := newAction(ta.Action)
+				if n := len(segments); n > 0 && segments[n-1].Actor == ta.Actor {
+					segments[n-1].Actions = append(segments[n-1].Actions, action)
+				} else {
+					segments = append(segments, playwright.ActorSegment{Actor: ta.Actor, Actions: []playwright.ExecutorAction{action}})
+				}
+			}
+		} else {
+			for _, p := range parsed.Actions {
+				actions = append(actions, newAction(p))
+			}
+		}
+
 		// Seeding faker makes {{faker.*}} output deterministic across runs,
 		// which is useful for debugging / reproducible specs. If FakerSeed is
 		// unset we leave faker nondeterministic.
@@ -80,14 +150,6 @@ func (r *RunCmd) Run(globals *Globals) error {
 				return fmt.Errorf("invalid FakerSeed %q: must be an integer: %w", seedStr, err)
 			}
 			gofakeit.Seed(seed)
-		}
-
-		for _, p := range parsed.Actions {
-			action := *playwright.NewExecutorAction(p)
-			if r.Timeout != "" {
-				action.Timeout = r.getParsedTimeout()
-			}
-			actions = append(actions, action)
 		}
 
 		cdpEndpoint := cmp.Or(parsed.GetMetaFieldString("CDPEndpoint"), r.CDPEndpoint)
@@ -107,6 +169,12 @@ func (r *RunCmd) Run(globals *Globals) error {
 			Headless:    headless,
 			Actions:     actions,
 			Context:     playwright.NewExecutionContext(),
+
+			ActorNames:  scenario.Actors,
+			Segments:    segments,
+			Bus:         multiActorBus(scenario),
+			SyncTimeout: scenario.Timeout,
+			OutputDir:   r.OutputDir,
 		}
 
 	} else if strings.HasSuffix(r.File, ".yaml") || strings.HasSuffix(r.File, ".yml") {
@@ -142,6 +210,7 @@ func (r *RunCmd) Run(globals *Globals) error {
 	failed := 0
 	totalStart := time.Now()
 	var lastResult playwright.Result
+	var lastMultiResult playwright.MultiActorResult
 
 	for i := range repeat {
 		executor.RunNumber = i + 1
@@ -162,9 +231,13 @@ func (r *RunCmd) Run(globals *Globals) error {
 			if repeat > 1 {
 				fmt.Fprintf(os.Stderr, "[run %d/%d] PASS (%s)\n", i+1, repeat, elapsed.Round(time.Millisecond))
 			}
-			if res, ok := raw.(playwright.Result); ok {
-				lastResult = res
-			}
+		}
+		switch res := raw.(type) {
+		case playwright.Result:
+			lastResult = res
+		case playwright.MultiActorResult:
+			lastMultiResult = res
+			printActorSummary(res)
 		}
 	}
 
@@ -176,7 +249,11 @@ func (r *RunCmd) Run(globals *Globals) error {
 
 	// Write structured output if requested.
 	if r.Output != "" && collector != nil {
-		report := playwright.BuildReport(r.File, passed, failed, collector.Events, totalElapsed)
+		var actorResults []playwright.ActorResult
+		if lastMultiResult.Actors != nil {
+			actorResults = lastMultiResult.Actors
+		}
+		report := playwright.BuildReport(r.File, passed, failed, collector.Events, totalElapsed, actorResults)
 		switch r.Output {
 		case "json":
 			if err := playwright.WriteJSONReport(os.Stdout, report); err != nil {

@@ -81,6 +81,13 @@ var actionMap = map[string]ActionFunc{
 	"ExpectId":                     StubExpectAction,
 	"ExpectJSProperty":             StubExpectAction,
 	"ExpectToMatchAriaSnapshot":    StubExpectAction,
+	// Multi-actor actions (handled as special cases in dispatchSingleAction;
+	// the stub entries keep hand-built action lists from failing as unknown)
+	"As":      StubExpectAction, // consumed at compile time
+	"Signal":  StubExpectAction,
+	"Await":   StubExpectAction,
+	"Capture": StubExpectAction,
+	"Barrier": StubExpectAction,
 	// Property-based testing actions
 	"Always":     AlwaysAction,
 	"Fuzz":       FuzzAction,

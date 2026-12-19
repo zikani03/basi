@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/alecthomas/participle/v2"
@@ -19,6 +20,12 @@ type ActionFunc int
 
 var actions = []string{
 	"Use", // Use allows users to import from other files
+	// Multi-actor actions
+	"As",
+	"Signal",
+	"Await",
+	"Capture",
+	"Barrier",
 	// Playwright Actions
 	"Click",
 	"DoubleClick",
@@ -98,17 +105,20 @@ var operandlessActions = map[string]bool{
 }
 
 func lexerActionsFromMap() string {
-	names := make([]string, 0)
-	for _, name := range actions {
-		names = append(names, name)
-	}
+	// participle's simple lexer picks the FIRST matching rule and Go regex
+	// alternation is leftmost-first, so a shorter name listed before a longer
+	// one sharing its prefix would win (e.g. "Select" stealing "SelectOption",
+	// or "As" stealing "Always"). Sort by descending length so longer action
+	// names are always tried before their prefixes.
+	names := slices.Clone(actions)
+	slices.SortStableFunc(names, func(a, b string) int { return len(b) - len(a) })
 	return strings.Join(names, "|")
 }
 
 var (
 	actionLexer = lexer.MustSimple([]lexer.SimpleRule{
 		{`Action`, lexerActionsFromMap()},
-		{`MetaField`, `ID|Title|URL|Description|Headless|Browsers|Browser|CDPEndpoint|Extends|FakerSeed`}, // TODO: support ScreenSizes
+		{`MetaField`, `ID|Title|URL|Description|Headless|Browsers|Browser|CDPEndpoint|Extends|FakerSeed|Actors|Mode|Timeout`}, // TODO: support ScreenSizes
 		{`Ident`, `[a-zA-Z][a-zA-Z_\d]*`},
 		{`Variable`, `\$[a-zA-Z][a-zA-Z_\d]*`},
 		{`Number`, `\d+`},
@@ -154,13 +164,13 @@ type FrontMatter struct {
 }
 
 type MetaField struct {
-	// Pos   lexer.Position
+	Pos   lexer.Position
 	Name  string `@MetaField`
 	Value string `":" @String`
 }
 
 type Action struct {
-	// Pos lexer.Position
+	Pos       lexer.Position
 	Action    string    `@Action`
 	Selector  *Selector `[ @@ ]`
 	Arguments *String   `[ @@ ]`
@@ -241,8 +251,10 @@ func Parse(filename string, r io.Reader) (*PlaywrightAction, error) {
 
 	// Post-parse validation: every action that is not explicitly navigation-only
 	// must carry at least one operand (Selector, Arguments, Variable or Number).
+	// Expect* actions are exempt: assertions target the locator established by
+	// the preceding action, so a bare "ExpectVisible" is meaningful.
 	for _, action := range pwAction.Actions {
-		if operandlessActions[action.Action] {
+		if operandlessActions[action.Action] || strings.HasPrefix(action.Action, "Expect") {
 			continue
 		}
 		if action.Selector == nil && action.Arguments == nil && action.Variable == nil && action.Number == nil {
