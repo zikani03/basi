@@ -16,14 +16,16 @@ type RunReport struct {
 	Runs     int                  `json:"runs"`
 	Pass     int                  `json:"pass"`
 	Fail     int                  `json:"fail"`
+	Actors   []ActorResult        `json:"actors,omitempty"`
 	Steps    []core.ProgressEvent `json:"steps"`
 	Duration string               `json:"duration"`
 	RunAt    string               `json:"run_at"`
 }
 
-// BuildReport constructs a RunReport from collected events.
-// Only terminal events (ok/fail) are included in Steps; "running" events are omitted.
-func BuildReport(file string, pass, fail int, events []core.ProgressEvent, duration time.Duration) RunReport {
+// BuildReport constructs a RunReport from collected events. Only terminal
+// events (ok/fail) are included in Steps; "running" events are omitted.
+// actors may be nil for single-actor runs.
+func BuildReport(file string, pass, fail int, events []core.ProgressEvent, duration time.Duration, actors []ActorResult) RunReport {
 	terminal := make([]core.ProgressEvent, 0, len(events))
 	for _, e := range events {
 		if e.Status != core.StepRunning {
@@ -36,6 +38,7 @@ func BuildReport(file string, pass, fail int, events []core.ProgressEvent, durat
 		Runs:     pass + fail,
 		Pass:     pass,
 		Fail:     fail,
+		Actors:   actors,
 		Steps:    terminal,
 		Duration: duration.String(),
 		RunAt:    time.Now().Format(time.RFC3339),
@@ -68,6 +71,9 @@ var reportTemplate = template.Must(template.New("report").Parse(`<!DOCTYPE html>
   .pass { background: #d4edda; color: #155724; }
   .fail { background: #f8d7da; color: #721c24; }
   .run-badge { background: #d1ecf1; color: #0c5460; }
+  .status-passed { color: #28a745; font-weight: 600; }
+  .status-failed { color: #dc3545; font-weight: 600; }
+  .status-cancelled { color: #856404; font-weight: 600; }
   table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
   th { text-align: left; padding: 0.5rem 0.75rem; background: #f5f5f5; border-bottom: 2px solid #ddd; }
   td { padding: 0.45rem 0.75rem; border-bottom: 1px solid #eee; vertical-align: top; }
@@ -89,6 +95,26 @@ var reportTemplate = template.Must(template.New("report").Parse(`<!DOCTYPE html>
   <span class="badge {{if .Passed}}pass{{else}}fail{{end}}">{{if .Passed}}PASSED{{else}}FAILED{{end}}</span>
   {{if gt .Runs 1}}&nbsp;<span class="badge run-badge">{{.Pass}}/{{.Runs}} runs passed</span>{{end}}
 </p>
+{{if .Actors}}
+<h2>Actors</h2>
+<table>
+  <thead>
+    <tr><th>Actor</th><th>Status</th><th>Steps</th><th>Failing action</th><th>Message</th><th>Screenshot</th></tr>
+  </thead>
+  <tbody>
+  {{range .Actors}}
+    <tr>
+      <td>{{.Name}}</td>
+      <td class="status-{{.Status}}">{{.Status}}</td>
+      <td>{{.StepsDone}}/{{.StepsTotal}}</td>
+      <td class="selector">{{if .FailLine}}line {{.FailLine}}: {{end}}{{.FailingAction}}</td>
+      <td class="msg">{{.FailMessage}}</td>
+      <td class="selector">{{.Screenshot}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{end}}
 <table>
   <thead>
     <tr>

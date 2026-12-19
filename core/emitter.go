@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"io"
+	"sync"
 	"time"
 )
 
@@ -17,6 +18,7 @@ const (
 type ProgressEvent struct {
 	Step       int        `json:"step"`
 	Run        int        `json:"run,omitempty"`
+	Actor      string     `json:"actor,omitempty"`
 	Action     string     `json:"action"`
 	Selector   string     `json:"selector,omitempty"`
 	Status     StepStatus `json:"status"`
@@ -25,6 +27,7 @@ type ProgressEvent struct {
 	DurationMs int64      `json:"duration_ms,omitempty"`
 }
 
+// NewProgressEvent builds a running event for a step.
 func NewProgressEvent(step, run int, action, selector string, status StepStatus) ProgressEvent {
 	return ProgressEvent{
 		Step:      step,
@@ -34,6 +37,11 @@ func NewProgressEvent(step, run int, action, selector string, status StepStatus)
 		Status:    status,
 		Timestamp: time.Now().Format(time.RFC3339),
 	}
+}
+
+func (ev ProgressEvent) withActor(actor string) ProgressEvent {
+	ev.Actor = actor
+	return ev
 }
 
 // Emitter receives progress events during a run.
@@ -61,7 +69,10 @@ type NoopEmitter struct{}
 func (NoopEmitter) Emit(ProgressEvent) {}
 
 // CollectingEmitter stores all events and optionally forwards to a wrapped emitter.
+// It is safe for concurrent use: multi-actor concurrent mode emits from
+// several goroutines.
 type CollectingEmitter struct {
+	mu      sync.Mutex
 	Events  []ProgressEvent
 	wrapped Emitter
 }
@@ -71,12 +82,16 @@ func NewCollectingEmitter(wrapped Emitter) *CollectingEmitter {
 }
 
 func (c *CollectingEmitter) Emit(ev ProgressEvent) {
+	c.mu.Lock()
 	c.Events = append(c.Events, ev)
+	c.mu.Unlock()
 	if c.wrapped != nil {
 		c.wrapped.Emit(ev)
 	}
 }
 
 func (c *CollectingEmitter) Reset() {
+	c.mu.Lock()
 	c.Events = c.Events[:0]
+	c.mu.Unlock()
 }

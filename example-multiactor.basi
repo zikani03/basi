@@ -1,0 +1,17 @@
+Title    : "Two actors exchange a page title"
+URL      : "https://example.com"
+Actors   : "alice,bob"
+Mode     : "sequential"
+Timeout  : "30"
+Headless : "yes"
+---
+As "alice"
+Capture "title" $pageTitle
+Signal "page-title" $pageTitle
+Barrier "seen"
+
+As "bob"
+Barrier "seen"
+Await "page-title"
+Find "title"
+ExpectText "title" $pageTitle

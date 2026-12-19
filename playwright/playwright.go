@@ -30,8 +30,17 @@ type Executor struct {
 	Actions     []ExecutorAction  `json:"actions" yaml:"actions"`
 	Headless    bool              `json:"headless" yaml:"headless"`
 	Context     *ExecutionContext `json:"-" yaml:"-"` // Execution context for property-based testing
-	Emitter     core.Emitter     `json:"-" yaml:"-"` // Progress emitter; nil means no-op
-	RunNumber   int              `json:"-" yaml:"-"` // Current run index (1-based) for repeated runs
+	Emitter     core.Emitter      `json:"-" yaml:"-"` // Progress emitter; nil means no-op
+	RunNumber   int               `json:"-" yaml:"-"` // Current run index (1-based) for repeated runs
+
+	// Multi-actor execution. When ActorNames is non-empty the executor runs a
+	// multi-actor scenario: one browser context per actor, and the timeline in
+	// ActorSegments is walked as a single sequence in sequential mode.
+	ActorNames  []string       `json:"-" yaml:"-"` // declared actor names, in declaration order
+	Segments    []ActorSegment `json:"-" yaml:"-"` // contiguous same-actor action segments, in timeline order
+	Bus         SignalBus      `json:"-" yaml:"-"` // signal bus shared by all actors; nil means single-actor
+	OutputDir   string         `json:"-" yaml:"-"` // directory for failure screenshots
+	SyncTimeout time.Duration  `json:"-" yaml:"-"` // default Await/Barrier timeout for multi-actor runs
 }
 
 type ExecutorAction struct {
@@ -42,6 +51,7 @@ type ExecutorAction struct {
 	Number   int     `json:"number,omitempty" yaml:"number"`             // Number for Fuzz step count
 	Options  any     `json:"options,omitempty" yaml:"options"`           // Options applicable to the given action
 	Timeout  float64 `json:"timeout,omitempty" yaml:"timeout,omitempty"` // timeout
+	Line     int     `json:"line,omitempty" yaml:"-"`                    // Source line in the .basi file, for failure reporting
 }
 
 func NewExecutorAction(act *basi.Action) *ExecutorAction {
@@ -64,6 +74,7 @@ func NewExecutorAction(act *basi.Action) *ExecutorAction {
 		Variable: variable,
 		Number:   number,
 		Options:  nil,
+		Line:     act.Pos.Line,
 	}
 }
 
@@ -169,6 +180,22 @@ func (e *Executor) Run(ctx context.Context) (interface{}, error) {
 	if err != nil {
 		return nil, fmt.Errorf("could not launch Chromium: %w", err)
 	}
+
+	if len(e.ActorNames) > 0 {
+		// Multi-actor scenario: one browser context per actor, then a single
+		// timeline walk. The browser and Playwright are torn down here so all
+		// exit paths share the same cleanup. The per-actor result is returned
+		// even on failure so callers can build the per-actor report.
+		result, multiErr := e.runMultiActor(ctx, browser)
+		if closeErr := browser.Close(); closeErr != nil && multiErr == nil {
+			multiErr = fmt.Errorf("could not close browser: %w", closeErr)
+		}
+		if stopErr := pw.Stop(); stopErr != nil && multiErr == nil {
+			multiErr = fmt.Errorf("could not stop Playwright: %w", stopErr)
+		}
+		return result, multiErr
+	}
+
 	context, err := browser.NewContext()
 	if err != nil {
 		return nil, fmt.Errorf("could not create context: %w", err)
@@ -194,7 +221,7 @@ func (e *Executor) Run(ctx context.Context) (interface{}, error) {
 		}
 	}
 
-	err = performActions(ctx, page, e.Actions, e.Context, emitter, runNumber)
+	err = performActions(ctx, page, e.Actions, e.Context, emitter, runNumber, "")
 	if err != nil {
 		return nil, err
 	}
@@ -234,7 +261,7 @@ func (e *Executor) Run(ctx context.Context) (interface{}, error) {
 	}, nil
 }
 
-func performActions(ctx context.Context, page playwrightgo.Page, actions []ExecutorAction, execCtx *ExecutionContext, emitter core.Emitter, runNumber int) error {
+func performActions(ctx context.Context, page playwrightgo.Page, actions []ExecutorAction, execCtx *ExecutionContext, emitter core.Emitter, runNumber int, actor string) error {
 	if execCtx == nil {
 		execCtx = NewExecutionContext()
 	}
@@ -245,6 +272,7 @@ func performActions(ctx context.Context, page playwrightgo.Page, actions []Execu
 		emitter.Emit(core.ProgressEvent{
 			Step:      i + 1,
 			Run:       runNumber,
+			Actor:     actor,
 			Action:    action.Action,
 			Selector:  action.Selector,
 			Status:    core.StepRunning,
@@ -258,6 +286,7 @@ func performActions(ctx context.Context, page playwrightgo.Page, actions []Execu
 			emitter.Emit(core.ProgressEvent{
 				Step:       i + 1,
 				Run:        runNumber,
+				Actor:      actor,
 				Action:     action.Action,
 				Selector:   action.Selector,
 				Status:     core.StepFail,
@@ -270,6 +299,7 @@ func performActions(ctx context.Context, page playwrightgo.Page, actions []Execu
 		emitter.Emit(core.ProgressEvent{
 			Step:       i + 1,
 			Run:        runNumber,
+			Actor:      actor,
 			Action:     action.Action,
 			Selector:   action.Selector,
 			Status:     core.StepOK,
@@ -366,15 +396,32 @@ func dispatchSingleAction(ctx context.Context, page playwrightgo.Page, i int, ac
 		return nil
 	}
 
+	// Handle multi-actor coordination actions. Like the special actions
+	// above, these run before selector interpolation: their Selector slot
+	// carries a signal/barrier name or a capture target, not always a CSS
+	// selector (Capture resolves its own selector with strict checks).
+	if isMultiActorAction(actionName) {
+		return performMultiActorAction(ctx, page, action, execCtx)
+	}
+
 	// Resolve $var references and {{faker.<type>}} tokens in the normal-action
 	// path. This runs AFTER the special-action early returns (Always, Extract,
 	// Fuzz, Eventually, Next) on purpose: those use Selector as a variable name
 	// or config expression that must not be interpolated. Mutating this
 	// loop-local copy is safe and ensures repeated runs regenerate fresh faker
-	// values and re-read variables each time.
+	// values and re-read variables each time. In multi-actor scenarios
+	// (StrictVars) referencing an unset variable fails the action.
 	if execCtx != nil {
-		action.Selector = execCtx.Interpolate(action.Selector)
-		action.Content = execCtx.Interpolate(action.Content)
+		resolved, err := execCtx.Resolve(action.Selector)
+		if err != nil {
+			return fmt.Errorf("action %s: %w", actionName, err)
+		}
+		action.Selector = resolved
+		resolved, err = execCtx.Resolve(action.Content)
+		if err != nil {
+			return fmt.Errorf("action %s: %w", actionName, err)
+		}
+		action.Content = resolved
 	}
 
 	if action.Selector == "" && actionName != "Extract" && actionName != "Fuzz" {
